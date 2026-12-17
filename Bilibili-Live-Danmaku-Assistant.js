@@ -1,17 +1,20 @@
 // ==UserScript==
 // @name         Bilibili-Live-Danmaku-Assistant (B站直播间弹幕增强脚本)
 // @namespace    https://github.com/SakikoTogawa0214/Bilibili-Live-Danmaku-Assistant/tree/main
-// @version      1.2
+// @version      1.3.0
 // @description  一个轻量、高效、完美融合原生的 B站 直播间弹幕增强 Tampermonkey (油猴) 脚本。
 // @author       SakikoTogawa0214
 // @match        https://live.bilibili.com/*
 // @icon         https://www.bilibili.com/favicon.ico
 // @grant        GM_addStyle
+// @grant        unsafeWindow
 // @license MIT
 // ==/UserScript==
 
 (function() {
     'use strict';
+
+    const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
 
     // ================= 1. 样式注入 =================
     GM_addStyle(`
@@ -32,16 +35,32 @@
         .btn-copy:hover { background-color: #ff4785; }
 
         /* 独轮车入口按钮样式 */
-        .unicycle-entry {
-            display: inline-block; vertical-align: middle; cursor: pointer;
-            margin-right: 12px; font-size: 14px; color: #9499A0; user-select: none;
-            transition: color 0.2s; position: relative;
+        #bili-unicycle-entry {
+            display: inline-flex; align-items: center; justify-content: center; flex: 0 0 24px;
+            width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+            cursor: pointer; color: inherit; background: transparent; font-size: 18px;
         }
-        .unicycle-entry:hover { color: #00D1F1; }
+        #bili-unicycle-entry:hover, #bili-unicycle-entry:focus-visible { background: #00d1f126; }
+        /* 保留 B 站原始下标和点击事件，视觉上将装扮包放到充电包之后。 */
+        .emoticons-pane .tab-pane-item[data-bili-outfit] { order: 1; }
+        .emoticons-pane .tab-pane-item[data-bili-charge] { position: relative; }
+        .tab-pane-item[data-bili-charge]::after {
+            content: '充'; position: absolute; right: 3px; bottom: 1px; pointer-events: none;
+            border-radius: 4px; background: #e64c82; color: white; font: bold 11px/15px sans-serif;
+            width: 15px; text-align: center;
+        }
+        .emoticons-pane .img-pane.bili-charge-pane {
+            box-sizing: border-box; max-height: calc(100% - 40px); overflow-y: auto;
+        }
+        #bili-assistant-notice {
+            position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%);
+            background: #18191ce6; color: white; padding: 8px 14px; border-radius: 8px;
+            z-index: 1000000; font-size: 13px; pointer-events: none;
+        }
 
         /* 独轮车面板样式 */
         .unicycle-panel {
-            display: none; position: fixed; width: 280px;
+            display: none; position: fixed; width: 280px; box-sizing: content-box;
             background: #fff; border: 1px solid #e3e5e7; border-radius: 8px;
             padding: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.2);
             z-index: 999999; cursor: default;
@@ -94,8 +113,8 @@
             border-radius: 4px; padding: 3px 8px; font-size: 12px; transition: 0.2s;
         }
         .unicycle-action button:hover { background: #e3e5e7; }
-        .unicycle-action .send-btn.running { background: #ff6699; color: #fff; }
-        .unicycle-action .send-btn.running:hover { background: #ff4785; }
+        .unicycle-action .uni-send-btn.running { background: #ff6699; color: #fff; }
+        .unicycle-action .uni-send-btn.running:hover { background: #ff4785; }
         .unicycle-action .del-btn:hover { color: #F56C6C; }
     `);
 
@@ -115,13 +134,164 @@
     function saveMemes(memes) { localStorage.setItem('bili_unicycle_memes', JSON.stringify(memes)); }
 
     // ================= 3. 核心发送功能 =================
+    function notify(message) {
+        document.getElementById('bili-assistant-notice')?.remove();
+        const notice = document.createElement('div');
+        notice.id = 'bili-assistant-notice';
+        notice.setAttribute('role', 'status');
+        notice.textContent = message;
+        document.body.appendChild(notice);
+        setTimeout(() => notice.remove(), 2600);
+    }
+
     function sendDanmaku(text) {
-        const textarea = document.querySelector('textarea.chat-input') || document.querySelector('.chat-input');
-        const sendBtn = document.querySelector('.send-btn, .bottom-actions button');
-        if (textarea && sendBtn) {
-            textarea.value = text;
-            textarea.dispatchEvent(new Event('input', { bubbles: true }));
-            setTimeout(() => { sendBtn.click(); }, 50);
+        const controls = document.querySelector('.chat-control-panel') || document;
+        const textarea = controls.querySelector('textarea.chat-input') || controls.querySelector('input.chat-input');
+        const sendBtn = controls.querySelector('.send-btn-wrapper') ||
+            controls.querySelector('.send-btn, .bottom-actions button');
+        if (!textarea || !sendBtn) return notify('没有找到弹幕输入栏，请检查是否已登录');
+        textarea.value = text;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        setTimeout(() => {
+            if (textarea.isConnected && textarea.value === text && sendBtn.isConnected) sendBtn.click();
+        }, 50);
+    }
+
+    function roomId() {
+        const id = page.BilibiliLive?.ROOMID || location.pathname.match(/^\/(?:blanc\/)?(\d+)\/?$/)?.[1];
+        return /^[1-9]\d*$/.test(id) ? String(id) : '';
+    }
+
+    const CHARGE_TYPE = 4;
+    const USER_PANEL = 'https://api.bilibili.com/x/emote/user/panel/web?business=reply';
+    const LIVE_PANEL = 'https://api.live.bilibili.com/xlive/web-ucenter/v2/emoticon/GetEmoticons?platform=pc&room_id=';
+    // 只在当前页面短暂复用同一次请求。用户表情和房间表情分开缓存。
+    const panelCache = new Map();
+    async function loadPanel(url) {
+        const previous = panelCache.get(url);
+        if (previous?.until > Date.now()) return previous.request;
+        const request = fetch(url, { credentials: 'include', signal: AbortSignal.timeout(8000) })
+            .then(response => response.json())
+            .then(({ code, data }) => {
+                if (code !== 0 || !Array.isArray(url === USER_PANEL ? data?.packages : data?.data)) {
+                    throw new Error('Invalid emote list');
+                }
+                return data;
+            });
+        panelCache.set(url, { request, until: Date.now() + 60000 });
+        try {
+            return await request;
+        } catch (error) {
+            if (panelCache.get(url)?.request === request) panelCache.delete(url);
+            throw error;
+        }
+    }
+
+    // 动态发布器按账号返回 type 12 的整包权益，不按当前主播筛选。
+    // 这里的 flags.unlocked 对可用表情也为 false，不能当作直播接口的 perm。
+    async function userChargePacks() {
+        const { packages } = await loadPanel(USER_PANEL);
+        const packs = [];
+        for (const pkg of packages) {
+            if (pkg.type !== 12 || !pkg.flags?.added || !Array.isArray(pkg.emote)) continue;
+            if (pkg.expire_time > 0 && pkg.expire_time <= Date.now() / 1000) continue;
+            const emoticons = [];
+            for (const emote of pkg.emote) {
+                const match = /^\[UPOWER_(\d+)_(.+)\]$/.exec(emote.text);
+                if (!match || (pkg.ref_mid && String(pkg.ref_mid) !== match[1]) || !emote.url) continue;
+                const name = emote.meta?.alias || match[2];
+                // 仅把当前账号清单中有效的条目转为直播原生大表情，不从聊天内容构造权限。
+                emoticons.push({
+                    emoticon_unique: 'upower_' + emote.text, emoticon_id: emote.id,
+                    emoji: name, descript: name, url: emote.url, identity: 5, perm: 1,
+                    width: 162, height: 162, in_player_area: 1, bulge_display: 1,
+                    is_dynamic: 0, emoticon_value_type: 1
+                });
+            }
+            if (emoticons.length) packs.push({
+                pkg_type: CHARGE_TYPE, pkg_id: pkg.id, pkg_name: pkg.text, current_cover: pkg.url,
+                pkg_perm: 1, unlock_identity: 5, emoticons
+            });
+        }
+        return packs;
+    }
+
+    async function repeatDanmaku(text, row) {
+        // 独立大表情的 data-danmaku 是展示名，data-file-id 才是 B 站发送时使用的标识。
+        let id = row?.dataset.fileId;
+        if (!row) {
+            // 播放器菜单可能只剩表情标识，右侧对应的聊天记录已经滚出列表。
+            if (/^\[UPOWER_\d+_.+\]$/.test(text)) id = 'upower_' + text;
+            else if (/^(?:upower_\[.+\]|room_\d+_\d+|official_\d+)$/.test(text)) id = text;
+        }
+        const emote = row?.querySelector('.danmaku-item-right.emoticon');
+        if (!id && !emote) {
+            if (text) sendDanmaku(text);
+            return;
+        }
+        const room = roomId();
+        const src = emote?.querySelector('img')?.src.split('@')[0];
+        try {
+            const charged = id?.startsWith('upower_[UPOWER_');
+            const data = charged ? { data: await userChargePacks() } : await loadPanel(LIVE_PANEL + room);
+            if (room !== roomId()) return;
+            for (const pkg of data.data) {
+                const item = pkg.emoticons?.find(e =>
+                    id ? e.emoticon_unique === id : src && e.url?.split('@')[0] === src);
+                if (!item) continue;
+                if (item.perm !== 1) return notify('当前账号尚未解锁该表情');
+                // 小表情和文字混排，使用原生输入框的短码。
+                if (pkg.pkg_type === 3) return sendDanmaku(text || item.descript);
+                const vm = page.document.querySelector('.chat-control-panel')?.__vue__;
+                if (!vm?.sendEmoticons) return notify('未找到直播间的表情发送功能，请刷新页面');
+                await vm.sendEmoticons(item, { pkgtype: pkg.pkg_type, fansBrand: data.fans_brand });
+                return;
+            }
+            notify(charged ? '你的动态表情列表中没有这枚可用的充电表情' : '当前直播间的表情包里没有这个表情');
+        } catch {
+            notify('表情暂时不可用，请稍后重试');
+        }
+    }
+
+    // 使用原生面板的 Vue 列表，保留原来的图标、切换方式和发送权限检查。
+    async function extendEmotePanel(pane, vm) {
+        const room = roomId();
+        try {
+            const charges = await userChargePacks();
+            if (!charges.length || !pane.isConnected || room !== roomId()) return;
+            const present = new Set(vm.emoticonsList.flatMap(pkg => pkg.emoticons.map(e => e.emoticon_unique)));
+            const added = [];
+            for (const charge of charges) {
+                charge.emoticons = charge.emoticons.filter(item => {
+                    if (present.has(item.emoticon_unique)) return false;
+                    present.add(item.emoticon_unique);
+                    return true;
+                });
+                if (charge.emoticons.length) added.push(charge);
+            }
+            if (!added.length) return;
+            const first = vm.emoticonsList.length;
+            vm.emoticonsList.push(...added);
+            await vm.$nextTick();
+            const tabs = pane.querySelectorAll('.tab-pane-item');
+            const grids = pane.querySelectorAll('.img-pane');
+            vm.emoticonsList.forEach((pkg, index) => {
+                const tab = tabs[index];
+                const grid = grids[index];
+                if (!tab || !grid) return;
+                // 切换分组时 Vue 会重写整个 class，使用独立属性保留排序和角标。
+                if (pkg.pkg_type === 5) tab.dataset.biliOutfit = '';
+                if (index < first) return;
+                tab.title = pkg.pkg_name;
+                tab.setAttribute('aria-label', pkg.pkg_name);
+                tab.dataset.biliCharge = '';
+                grid.classList.add('bili-charge-pane');
+                grid.querySelectorAll('.emoticon-item').forEach((cell, i) => {
+                    cell.title = pkg.emoticons[i]?.emoji || '';
+                });
+            });
+        } catch {
+            if (pane.isConnected) notify('充电表情加载失败，可重新打开表情面板重试');
         }
     }
 
@@ -129,7 +299,7 @@
     function updateVisualIndicator() {
         const items = document.querySelectorAll('.unicycle-item');
         items.forEach((item, idx) => {
-            const btn = item.querySelector('.send-btn');
+            const btn = item.querySelector('.uni-send-btn');
             if (!runState) {
                 item.classList.remove('running-active');
                 btn.classList.remove('running');
@@ -233,7 +403,7 @@
             actionBox.className = 'unicycle-action';
 
             const sendBtn = document.createElement('button');
-            sendBtn.className = 'send-btn';
+            sendBtn.className = 'uni-send-btn';
             sendBtn.onclick = () => {
                 if (runState) stopUnicycle();
                 else {
@@ -261,17 +431,14 @@
         updateVisualIndicator();
     }
 
-    function initUnicycle() {
-        const rightPart = document.querySelector('.control-panel-icon-row .icon-right-part');
-        const likeBtn = document.querySelector('.like-btn');
-        if (!rightPart || !likeBtn) { setTimeout(initUnicycle, 1000); return; }
-        if (document.querySelector('#bili-unicycle-entry')) return;
-
-        const entryWrapper = document.createElement('div');
+    function createUnicycle() {
+        const entryWrapper = document.createElement('button');
+        entryWrapper.type = 'button';
         entryWrapper.id = 'bili-unicycle-entry';
         entryWrapper.className = 'unicycle-entry';
-        entryWrapper.innerText = '🦼 独轮车';
-        rightPart.insertBefore(entryWrapper, likeBtn);
+        entryWrapper.title = '独轮车';
+        entryWrapper.setAttribute('aria-label', '独轮车');
+        entryWrapper.innerText = '🦼';
 
         const panel = document.createElement('div');
         panel.id = 'bili-unicycle-panel';
@@ -349,11 +516,9 @@
             } else {
                 const rect = entryWrapper.getBoundingClientRect();
                 panel.style.bottom = (window.innerHeight - rect.top + 10) + 'px';
-                let leftPos = rect.right - 280;
-                if (leftPos < 10) leftPos = 10;
-                panel.style.left = leftPos + 'px';
-                panel.style.right = 'auto';
                 panel.classList.add('show');
+                panel.style.left = Math.max(8, Math.min(rect.right, window.innerWidth - 8) - panel.offsetWidth) + 'px';
+                panel.style.right = 'auto';
             }
         };
         panel.addEventListener('click', (e) => { e.stopPropagation(); });
@@ -372,15 +537,38 @@
             input.value = ''; renderUnicycleList(listContainer);
         };
         input.onkeypress = (e) => { if (e.key === 'Enter') addBtn.click(); };
+        return entryWrapper;
+    }
+
+    function initControls() {
+        let entry;
+        const initialized = new WeakSet();
+        function syncControls() {
+            if (!entry?.isConnected) {
+                const right = document.querySelector('.chat-main-row .icon-right-part, .control-panel-icon-row .icon-right-part');
+                if (right) {
+                    entry ??= createUnicycle();
+                    right.insertBefore(entry, right.querySelector(':scope > .like-btn'));
+                }
+            }
+            const pane = page.document.querySelector('.chat-control-panel .emoticons-pane');
+            if (!pane || initialized.has(pane)) return;
+            const vm = pane.parentElement.__vue__;
+            if (vm?.loading || !Array.isArray(vm?.emoticonsList) || !vm.emoticonsList.length) return;
+            initialized.add(pane);
+            extendEmotePanel(pane, vm);
+        }
+        syncControls();
+        // 登录或切换布局时 B 站会重建工具栏，表情弹窗也会在每次打开时重新创建。
+        new MutationObserver(changes => {
+            if (!entry?.isConnected || changes.some(m => m.target.closest?.('.chat-control-panel'))) syncControls();
+        }).observe(document.body, { childList: true, subtree: true });
     }
 
     // ================= 7. 聊天栏悬浮操作组 =================
     function initActionGroup() {
-        const chatList = document.querySelector('#chat-history-list');
-        if (!chatList) { setTimeout(initActionGroup, 1000); return; }
-
-        chatList.addEventListener('mouseover', (e) => {
-            const chatItem = e.target.closest('.chat-item.danmaku-item');
+        document.addEventListener('mouseover', (e) => {
+            const chatItem = e.target.closest('#chat-history-list .chat-item.danmaku-item');
             if (chatItem && !chatItem.querySelector('.bili-action-group')) {
                 const group = document.createElement('div');
                 group.className = 'bili-action-group';
@@ -399,22 +587,20 @@
             }
         });
 
-        chatList.addEventListener('click', (e) => {
+        document.addEventListener('click', (e) => {
             if (e.target.classList.contains('bili-action-btn')) {
                 e.stopPropagation(); e.preventDefault();
                 const chatItem = e.target.closest('.chat-item.danmaku-item');
                 if (chatItem) {
                     const text = chatItem.getAttribute('data-danmaku');
-                    if (text) {
-                        if (e.target.classList.contains('btn-plus1')) {
-                            sendDanmaku(text);
-                        } else if (e.target.classList.contains('btn-copy')) {
-                            navigator.clipboard.writeText(text).then(() => {
-                                const originalText = e.target.innerText;
-                                e.target.innerText = '成功!';
-                                setTimeout(() => { e.target.innerText = originalText; }, 1000);
-                            });
-                        }
+                    if (e.target.classList.contains('btn-plus1')) {
+                        repeatDanmaku(text, chatItem);
+                    } else if (text && e.target.classList.contains('btn-copy')) {
+                        navigator.clipboard.writeText(text).then(() => {
+                            const originalText = e.target.innerText;
+                            e.target.innerText = '成功!';
+                            setTimeout(() => { e.target.innerText = originalText; }, 1000);
+                        });
                     }
                 }
             }
@@ -448,7 +634,10 @@
                         const currentText = textSpan ? textSpan.textContent.trim() : null;
 
                         if (currentText) {
-                            sendDanmaku(currentText);
+                            const rows = document.querySelectorAll('#chat-history-list .danmaku-item[data-danmaku]');
+                            const row = Array.from(rows).reverse().find(item =>
+                                item.dataset.danmaku === currentText || item.dataset.fileId === currentText);
+                            repeatDanmaku(currentText, row);
                         }
 
                         // 调用 B 站原生的“关闭”按钮来清理框架状态
@@ -470,7 +659,7 @@
 
     // ================= 启动 =================
     initActionGroup();
-    initUnicycle();
+    initControls();
     initAntiSpam();
     initPlayerContextMenu();
 

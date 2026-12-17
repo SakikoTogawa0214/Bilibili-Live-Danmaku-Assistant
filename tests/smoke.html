@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'none'; img-src data:; form-action 'none'">
+<title>弹幕助手离线测试</title>
+<body>
+<pre id="result">测试中</pre>
+<div id="chat-history-list"><div class="chat-items"></div></div>
+<input class="chat-input" value="全屏输入框">
+<div class="chat-control-panel">
+    <div class="chat-main-row">
+        <textarea class="chat-input"></textarea>
+        <div class="send-btn-wrapper"></div>
+        <div class="icon-right-part"><div class="like-btn"></div></div>
+    </div>
+</div>
+<script>
+    // 只在这个离线页面模拟直播间。CSP 同时禁止所有网络请求。
+    const find = selector => document.querySelector(selector);
+    const controls = find('.chat-control-panel');
+    const sent = [];
+    const free = { emoticon_unique: 'room_30655190_49162', emoji: '打call', perm: 1 };
+    const charge = 'upower_[UPOWER_1789460279_亲鼠你]';
+    const other = 'upower_[UPOWER_123_亲鼠你]';
+    const locked = { emoticon_unique: 'room_30655190_888', perm: 0 };
+    const packs = [{ pkg_type: 2, emoticons: [free, locked] }, { pkg_type: 5, emoticons: [] }];
+    function packageFor(mid, name) {
+        return {
+            id: mid, text: name + '（充电）', type: 12, flags: { added: true }, ref_mid: mid, expire_time: 0,
+            emote: [{ id: mid, text: '[UPOWER_' + mid + '_亲鼠你]', meta: { alias: '亲鼠你' },
+                flags: { unlocked: false }, url: 'data:image/png;base64,' }]
+        };
+    }
+    const packages = [
+        packageFor(1789460279, '弥月'), packageFor(123, '另一个UP'), packageFor(123, '重复包'),
+        { ...packageFor(456, '过期包'), expire_time: 1 },
+        { ...packageFor(789, '未添加'), flags: { added: false } },
+        { ...packageFor(234, '普通包'), type: 3 }
+    ];
+    window.BilibiliLive = { ROOMID: 30655190 };
+    window.GM_addStyle = css => {
+        document.head.appendChild(document.createElement('style')).textContent = css;
+    };
+    let roomRequests = 0, userRequests = 0;
+    window.fetch = async url => {
+        if (url === 'https://api.bilibili.com/x/emote/user/panel/web?business=reply') {
+            userRequests++;
+            return { json: async () => ({ code: 0, data: { packages } }) };
+        }
+        roomRequests++;
+        if (new URL(url).searchParams.get('room_id') !== '30655190') throw Error('模拟请求失败');
+        return { json: async () => ({ code: 0, data: { data: packs, fans_brand: 1 } }) };
+    };
+    controls.__vue__ = {
+        sendEmoticons(item, options) { sent.push([options.pkgtype, item.emoticon_unique]); }
+    };
+    find('.send-btn-wrapper').onclick = () => sent.push(['text', find('textarea').value]);
+</script>
+<script src="../Bilibili-Live-Danmaku-Assistant.js"></script>
+<script>
+    const log = find('#result');
+    const tick = () => new Promise(resolve => setTimeout(resolve, 90));
+    function check(ok, label) {
+        if (!ok) throw Error(label);
+        log.textContent += '\n通过　' + label;
+    }
+    function repeat(text, id) {
+        const row = document.createElement('div');
+        row.className = 'chat-item danmaku-item';
+        row.dataset.danmaku = text;
+        if (id) row.dataset.fileId = id;
+        find('.chat-items').appendChild(row);
+        row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        row.querySelector('.btn-plus1').click();
+        return tick();
+    }
+    async function run() {
+        const entry = find('#bili-unicycle-entry');
+        entry.click();
+        check(entry.nextElementSibling === find('.like-btn') && find('.unicycle-panel.show'), '新版工具栏与面板');
+        entry.click();
+        const right = find('.icon-right-part');
+        right.replaceWith(right.cloneNode(false));
+        await tick();
+        check(entry.isConnected && document.querySelectorAll('.unicycle-panel').length === 1, '工具栏重建且没有点赞按钮');
+
+        await repeat('普通弹幕');
+        check(sent.length === 1 && sent[0][1] === '普通弹幕' && find('input').value === '全屏输入框', '文字只进聊天输入框');
+        await repeat('打call', free.emoticon_unique);
+        check(sent.length === 2 && sent[1][0] === 2 && sent[1][1] === free.emoticon_unique, '房间表情按标识发送');
+        await repeat('亲鼠你', charge);
+        check(sent.length === 3 && sent[2][0] === 4 && sent[2][1] === charge, '按动态面板清单复读充电表情');
+        await repeat('自豪', locked.emoticon_unique);
+        check(sent.length === 3 && find('#bili-assistant-notice').textContent.includes('未解锁'), '未解锁时只提示');
+        await repeat('未知表情', 'room_1_2');
+        check(sent.length === 3 && find('textarea').value === '普通弹幕', '未知表情不误发为文字');
+        await repeat('亲鼠你', 'upower_[UPOWER_456_亲鼠你]');
+        await repeat('亲鼠你', 'upower_[UPOWER_789_亲鼠你]');
+        check(sent.length === 3, '过期及不在可用清单中的包不发送');
+        await repeat('亲鼠你', other);
+        check(sent.length === 4 && sent[3][1] === other, '不同 UP 的同名表情按完整标识区分');
+
+        const dialog = document.createElement('div');
+        dialog.innerHTML = '<div class="emoticons-pane"></div>';
+        dialog.__vue__ = {
+            emoticonsList: [...packs],
+            async $nextTick() {
+                const pane = dialog.firstElementChild;
+                for (const pkg of this.emoticonsList) {
+                    pane.insertAdjacentHTML('beforeend', '<div class="tab-pane-item"></div><div class="img-pane"></div>');
+                    for (const item of pkg.emoticons) {
+                        const cell = document.createElement('button');
+                        cell.className = 'emoticon-item';
+                        cell.onclick = () => controls.__vue__.sendEmoticons(item, { pkgtype: pkg.pkg_type });
+                        pane.lastElementChild.appendChild(cell);
+                    }
+                }
+            }
+        };
+        controls.appendChild(dialog);
+        await tick();
+        check(dialog.__vue__.emoticonsList.length === 4 && roomRequests === 1 && userRequests === 1, '独立缓存两份清单，充电包去重');
+        const tabs = document.querySelectorAll('[data-bili-charge]');
+        check(tabs.length === 2 && tabs[0].title === '弥月（充电）' && tabs[1].title === '另一个UP（充电）', '按 UP 分组展示');
+        tabs[0].className = 'tab-pane-item active';
+        check(getComputedStyle(tabs[0], '::after').content.includes('充') &&
+            getComputedStyle(find('[data-bili-outfit]')).order === '1', '切换标签后保留充电角标和分组位置');
+        const cells = document.querySelectorAll('.bili-charge-pane button');
+        cells[0].click();
+        cells[1].click();
+        check(cells.length === 2 && sent.length === 6 && sent[4][1] === charge && sent[5][1] === other, '各分组使用原生发送');
+        document.body.insertAdjacentHTML('beforeend', '<aside><span>打call</span><ul><li>复制弹幕</li></ul></aside>');
+        await tick();
+        find('.ex-context-plus1').click();
+        await tick();
+        check(sent.length === 7 && sent[6][1] === free.emoticon_unique, '播放器菜单复用匹配的表情');
+        window.BilibiliLive.ROOMID = 123;
+        await repeat('打call', free.emoticon_unique);
+        check(roomRequests === 2 && sent.length === 7, '换房后不使用旧的房间清单，请求失败不误发');
+        await repeat('亲鼠你', charge);
+        check(userRequests === 1 && sent[7][1] === charge, '换房后仍可使用全站充电表情');
+        log.dataset.status = 'pass';
+        log.textContent += '\n全部通过';
+    }
+    run().catch(err => {
+        log.dataset.status = 'fail';
+        log.textContent += '\n失败　' + err.message;
+    });
+</script>
+</body>
+</html>
